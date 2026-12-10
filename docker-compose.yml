@@ -1,0 +1,38 @@
+# 门控线性递归分片训练核验台 —— Docker Compose 编排
+#
+# 启动核验台（Web UI + HTTP API）：
+#   docker compose up --build
+# 然后打开 http://localhost:8000
+#
+# 运行完整核验套件（核心对拍 + 规模/内存 + HTTP 契约）：
+#   docker compose run --rm verify
+#
+# 对正在运行的 bench 服务做 HTTP 端到端核验：
+#   docker compose run --rm verify \
+#     python scripts/verify.py --base-url http://bench:8000 \
+#       --report /app/reports/http-report.json
+
+services:
+  bench:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: glr-shard-verify-bench:latest
+    container_name: glr-shard-verify-bench
+    ports:
+      - "${BENCH_PORT:-8000}:8000"
+    restart: unless-stopped
+
+  verify:
+    image: glr-shard-verify-bench:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["verify"]
+    container_name: glr-shard-verify
+    command: ["python", "scripts/verify.py"]
+    volumes:
+      - ./reports:/app/reports
+    depends_on:
+      bench:
+        condition: service_healthy

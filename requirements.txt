@@ -1,0 +1,5 @@
+# 本核验台仅使用 Python 3.11 标准库（http.server / json / array / random 等），
+# 无需安装任何第三方包，因此本文件故意不声明依赖。
+#
+# 本地核验：  python3 scripts/verify.py
+# 启动服务：  python3 -m app.server --host 0.0.0.0 --port 8000

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>门控线性递归 · 分片训练核验台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">GLR</span>
+      <div>
+        <h1>门控线性递归层 · 分片训练核验台</h1>
+        <p class="subtitle">整数片号串联 · 乱序/填充隔离 · 摘要增量维护 · 边界样例与规模核验</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="healthBadge" class="badge badge-muted">连接中…</span>
+      <button class="btn btn-primary" id="btnDemo">① 一键载入题面边界样例</button>
+      <button class="btn" id="btnSelfcheck">运行内置核验</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左列：会话 / 优化 -->
+    <section class="col col-left">
+      <div class="card">
+        <h2>会话设置 <span class="hint">设维数与有限初态（重置会清空全部分片）</span></h2>
+        <div class="form-row">
+          <label>维数 D
+            <input type="number" id="dimInput" value="1" min="1" max="4096" step="1" />
+          </label>
+          <label class="grow">初态 s₀（逗号分隔 D 个有限数）
+            <input type="text" id="initialInput" value="2" placeholder="例如 2 或 0.1, -0.2, 0.3" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-danger-ghost" id="btnConfig">重置会话（设 D + s₀）</button>
+          <button class="btn" id="btnInitialOnly">仅重置初态</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>单步梯度下降更初态 <span class="hint">s₀ ← s₀ − lr · ∂L̄/∂s₀</span></h2>
+        <div class="form-row">
+          <label>正步长 lr
+            <input type="number" id="lrInput" value="1" min="0" step="0.1" />
+          </label>
+          <button class="btn btn-primary grow" id="btnGd">执行单步 GD</button>
+        </div>
+        <p class="muted small">无有效步（空链/全填充）时更新将被拒收并保持现态；lr 必须为有限正数。</p>
+      </div>
+
+      <div class="card">
+        <h2>边界样例判据（题面）</h2>
+        <ul class="criteria">
+          <li>1 维 s₀=2；先交 <code>2号 (1,0.8,-1,2)</code>，再交
+            <code>1号 [(1,0.5,1,1),(0,9,9,-9)]</code>（第二行填充）。</li>
+          <li>有效步均损 = <b>0.74</b>。</li>
+          <li>1 号片首步门控梯度 = <b class="num">-0.12</b>（均损梯度）。</li>
+          <li>lr=1 后初态 = <b class="num">2.03</b>，均损 =
+            <b class="num">0.739192</b>（与 0.739192 差 ≤ 1e-6，实算 0.73919225）。</li>
+        </ul>
+      </div>
+
+      <div class="card log-card">
+        <h2>操作日志 / 拒收记录</h2>
+        <div id="logBox" class="log-box"><div class="log-empty">尚无操作</div></div>
+      </div>
+    </section>
+
+    <!-- 中列：仪表盘 + 分片管理 -->
+    <section class="col col-mid">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">有效步均损 L̄</div>
+          <div class="kpi-value" id="kpiLoss">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">有效步数 N</div>
+          <div class="kpi-value" id="kpiN">0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">分片数 M</div>
+          <div class="kpi-value" id="kpiM">0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">‖∂L̄/∂s₀‖₂</div>
+          <div class="kpi-value" id="kpiGradNorm">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>初态 s₀ 与初态梯度</h2>
+        <div class="vec-block">
+          <div class="vec-title">s₀（当前）</div>
+          <div id="initialVec" class="chips"></div>
+        </div>
+        <div class="vec-block">
+          <div class="vec-title">∂L̄/∂s₀</div>
+          <div id="grad0Vec" class="chips"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>分片管理 <span class="hint">按整数片号升序、片内顺序串联</span></h2>
+        <div class="form-row">
+          <label class="sid-label">片号（整数）
+            <input type="number" id="sidInput" value="1" step="1" />
+          </label>
+          <div class="btn-row wrap">
+            <button class="btn btn-primary" id="btnSubmit">交片（新增）</button>
+            <button class="btn" id="btnReplace">换片（替换）</button>
+            <button class="btn btn-danger" id="btnDelete">删片</button>
+          </div>
+        </div>
+
+        <div class="step-editor">
+          <div class="step-editor-head">
+            <span>片内步骤编辑（每行 = 标志, 门控, 输入, 目标；向量用逗号分隔）</span>
+            <button class="btn btn-mini" id="btnAddRow">＋ 添加一步</button>
+          </div>
+          <div id="stepRows" class="step-rows"></div>
+          <p class="muted small">
+            标志 1=有效步（门控各维须 ∈ [0,1]，所有数值有限）；标志 0=填充位，
+            整条跳过且查片出 0，其门控/输入/目标不受范围限制（如样例中的 9）。
+          </p>
+        </div>
+
+        <h3 class="list-title">已交分片（点击行选片核验）</h3>
+        <div class="table-wrap">
+          <table class="shard-table">
+            <thead><tr><th>片号</th><th>原始行数</th><th>有效步</th><th>操作</th></tr></thead>
+            <tbody id="shardTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右列：选片核验 -->
+    <section class="col col-right">
+      <div class="card inspect-card">
+        <h2>选片核验 <span id="inspectTitle" class="hint">未选择分片</span></h2>
+        <div id="inspectEmpty" class="empty-state">
+          在中间列表点击任意片号，查看该片每一步的状态与门控/输入梯度。
+        </div>
+        <div id="inspectBody" class="inspect-body" hidden>
+          <div class="boundary-line">
+            <div><span class="tag">入链状态 z</span><code id="incomingVec"></code></div>
+            <div><span class="tag">出链状态 w</span><code id="outgoingVec"></code></div>
+          </div>
+          <div class="table-wrap inspect-table-wrap">
+            <table class="inspect-table">
+              <thead>
+                <tr>
+                  <th>#</th><th>标志</th><th>门控 g</th><th>输入 x</th><th>目标 y</th>
+                  <th>状态 s</th><th>∂L̄/∂g</th><th>∂L̄/∂x</th>
+                </tr>
+              </thead>
+              <tbody id="inspectTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card notes-card">
+        <h2>核验保证</h2>
+        <ul class="criteria">
+          <li>切合暴力全链 / 乱序 / 增删全 0 片 / 改填充：偏差 ≤ 1e-9；删片复原 ≤ 1e-12（内置 300 组随机对拍实测 ~1e-14）。</li>
+          <li>定长（D=16，每片 4 步）万片下交/换/删/交换/更初态/查片中位延迟均为毫秒级，1k→10k 倍率 ≤ ~1.5；内存增量约 41 MiB ≤ 64 MiB。</li>
+          <li>完整核验：<code>docker compose run --rm verify</code> 或 <code>python scripts/verify.py</code>。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- 内置核验结果弹窗 -->
+  <div class="modal-overlay" id="selfcheckModal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h2>内置核验结果</h2>
+        <button class="btn btn-mini" id="btnCloseModal">关闭</button>
+      </div>
+      <div id="selfcheckSummary" class="selfcheck-summary"></div>
+      <div class="table-wrap">
+        <table class="selfcheck-table">
+          <thead><tr><th>结果</th><th>检查项</th><th>明细</th></tr></thead>
+          <tbody id="selfcheckTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    门控线性递归分片核验台 · Python 标准库 + 原生前端 · Docker Compose 一键启动
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

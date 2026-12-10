@@ -1,0 +1,166 @@
+{
+  "all_passed": true,
+  "core_passed": true,
+  "scale_passed": true,
+  "http_passed": true,
+  "base_url": "in-process",
+  "results": [
+    {
+      "name": "边界样例：损0.74 / 门控梯度-0.12 / GD→2.03 / 损0.739192",
+      "ok": true,
+      "detail": "均损=0.740000000, g1首步∂g=-0.120000000, GD后s0=2.030000000, 均损=0.739192250",
+      "metrics": {
+        "avg_loss": 0.7399999999999999,
+        "gate_grad_shard1_step0": -0.1200000000000001,
+        "s0_after_gd": 2.0300000000000002,
+        "loss_after_gd": 0.7391922499999999
+      }
+    },
+    {
+      "name": "随机一致性 300 组（含乱序/填充/边界门控0与1/负片号）",
+      "ok": true,
+      "detail": "对暴力全链最大偏差 1.066e-14（阈值1e-9）；乱序-有序最大偏差 7.105e-15（阈值1e-12）",
+      "metrics": {
+        "worst_diff": 1.0658141036401503e-14,
+        "worst_order_diff": 7.105427357601002e-15,
+        "trials": 300
+      }
+    },
+    {
+      "name": "改填充/增删全0片偏差≤1e-9，删片复原≤1e-12",
+      "ok": true,
+      "detail": "填充扰动/全填充片最大偏差 0.000e+00；换片复原 0.000e+00；全0门控片增删复原 0.000e+00",
+      "metrics": {
+        "max_diff": 0.0,
+        "restore_diff": 0.0,
+        "zero_gate_restore_diff": 0.0
+      }
+    },
+    {
+      "name": "随机链删片后同内容复原（全量签名）",
+      "ok": true,
+      "detail": "复原最大偏差 0.000e+00（阈值 1e-12）",
+      "metrics": {
+        "restore_diff": 0.0
+      }
+    },
+    {
+      "name": "非法输入/未知片/空步更新全部拒收且保现态",
+      "ok": true,
+      "detail": "全部拒收路径状态不变",
+      "metrics": {}
+    },
+    {
+      "name": "无有效步留空；全填充片查片出 0",
+      "ok": true,
+      "detail": "avg_loss/grad=null，填充行全 0",
+      "metrics": {}
+    },
+    {
+      "name": "内存增量 ≤64MiB（实测 40.81 MiB）",
+      "ok": true,
+      "detail": "rss 11.4→52.2 MiB",
+      "metrics": {
+        "mem_delta_mib": 40.81
+      }
+    },
+    {
+      "name": "定长操作 1k→10k 片不线性变慢（中位延迟阈值内且倍率≤4）",
+      "ok": true,
+      "detail": "inspect_shard: 1k=1.463ms 10k=1.119ms ratio=0.77；replace_shard: 1k=1.373ms 10k=1.217ms ratio=0.89；submit_shard: 1k=0.568ms 10k=0.669ms ratio=1.18；delete_shard: 1k=0.474ms 10k=0.510ms ratio=1.08；swap_two_shards: 1k=1.584ms 10k=1.616ms ratio=1.02；update_initial_gd: 1k=0.048ms 10k=0.012ms ratio=0.24；朴素全链前向+反向对照: 624.1ms",
+      "metrics": {
+        "naive_full_chain_ms": 624.12
+      }
+    },
+    {
+      "name": "GET /api/health",
+      "ok": true,
+      "detail": "status=200",
+      "metrics": {}
+    },
+    {
+      "name": "GET / 返回核验台页面",
+      "ok": true,
+      "detail": "bytes=6970",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 边界样例：均损0.74 / 1号首步门控梯度-0.12",
+      "ok": true,
+      "detail": "status=200 avg_loss=0.7399999999999999 gate_grad=-0.1200000000000001",
+      "metrics": {
+        "avg_loss": 0.7399999999999999,
+        "gate_grad": -0.1200000000000001
+      }
+    },
+    {
+      "name": "HTTP 步长1 GD：初态2.03，均损0.739192(≤1e-6)",
+      "ok": true,
+      "detail": "status=200 s0=2.0300000000000002 loss=0.7391922499999999",
+      "metrics": {
+        "s0": 2.0300000000000002,
+        "loss_after_gd": 0.7391922499999999
+      }
+    },
+    {
+      "name": "HTTP config 重置为空会话",
+      "ok": true,
+      "detail": "status=200 state={'dim': 1, 'initial': [0.0], 'initial_grad': None, 'avg_loss': None, 'valid_steps': 0, 'shard_count': 0, 'shards': []}",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 空步更新拒收(409)且初态保持0",
+      "ok": true,
+      "detail": "gd_status=409 error=当前无有效步，空步更新拒收，初态保持",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 维数/初态不匹配拒收保现态",
+      "ok": true,
+      "detail": "status=400 error=初态 长度为 1，与设定维数 2 不一致",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 重复交片拒收(409)",
+      "ok": true,
+      "detail": "status=409",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 有效门控越界拒收(400)且不入树",
+      "ok": true,
+      "detail": "status=400 ids=[1, 2] error=第 1 步 为有效步，门控各分量必须 ∈ [0,1]，第 1 维=1.5",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 删未知片拒收(404)",
+      "ok": true,
+      "detail": "status=404 error=未知片号 42，删片拒收且现态保持",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 查1号片：两行、填充行出0",
+      "ok": true,
+      "detail": "rows=2 pad_state=[0.0]",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 交片3→删片3→再删拒收",
+      "ok": true,
+      "detail": "add=200 ok=True；del=200 ok=True；redel_status=404 error=未知片号 3，删片拒收且现态保持",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 交换1/2号片内容（顺序按片号重串）",
+      "ok": true,
+      "detail": "after swap shard1 g=[0.8] x=[-1.0] shard2 g=[0.5]",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP /api/selfcheck 全部核心检查通过",
+      "ok": true,
+      "detail": "checks=6 failed=[]",
+      "metrics": {}
+    }
+  ]
+}
