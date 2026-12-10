@@ -16,7 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .engine import Engine, RejectError, load_canonical
+from .continuation import ContinuationEngine, load_continuation_demo
+from .engine import RejectError, load_canonical
 from .selftest import run_core_checks
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -34,7 +35,8 @@ class BenchState:
 
     def __init__(self, preload_canonical: bool = True):
         self.lock = threading.RLock()
-        self.engine = Engine(dim=1, initial=[2.0])
+        # ContinuationEngine 完整兼容原 Engine 接口，并额外提供前缀续写区。
+        self.engine = ContinuationEngine(dim=1, initial=[2.0])
         if preload_canonical:
             load_canonical(self.engine)
 
@@ -173,7 +175,10 @@ class BenchHandler(BaseHTTPRequestHandler):
 
         # GET /api/state
         if method == "GET" and parts == ["api", "state"]:
-            self.send_json({"ok": True, **eng.state_view()})
+            view = eng.state_view()
+            # 原字段全部保留；额外附上续写区紧凑组态（支明细走专用 GET）。
+            view["continuation"] = eng.continuation.compact_view()
+            self.send_json({"ok": True, **view})
             return
 
         # GET /api/shards
@@ -304,6 +309,92 @@ class BenchHandler(BaseHTTPRequestHandler):
             dash = eng.delete(sid)
             self.send_json({"ok": True, "action": "delete", "sid": sid,
                             "dashboard": dash})
+            return
+
+        # ------------------------------------------------------------------
+        # 前缀续写区（兼容原接口的新增能力；主区原有路由全部保持不变）
+        # ------------------------------------------------------------------
+
+        cont = eng.continuation
+
+        # GET /api/continuation  —— 续写组完整视图（含各支权重/均损明细）
+        if method == "GET" and parts == ["api", "continuation"]:
+            self.send_json({"ok": True, "continuation": cont.view()})
+            return
+
+        # POST /api/continuation/lock | unlock
+        if method == "POST" and len(parts) == 3 and parts[1] == "continuation" \
+                and parts[2] in ("lock", "unlock"):
+            if parts[2] == "lock":
+                view = cont.lock()
+                self.send_json({"ok": True, "action": "lock",
+                                "continuation": view})
+            else:
+                view = cont.unlock()
+                self.send_json({"ok": True, "action": "unlock",
+                                "continuation": view})
+            return
+
+        # POST /api/continuation/writeback  —— 正步长沿组梯度回写初态
+        if method == "POST" and parts == ["api", "continuation", "writeback"]:
+            body = self.read_json()
+            lr = body.get("lr", body.get("step_size",
+                                         body.get("learning_rate", 1.0)))
+            view = cont.writeback(lr)
+            self.send_json({"ok": True, "action": "writeback",
+                            "continuation": view, "dashboard": eng.dashboard()})
+            return
+
+        # POST /api/continuation/branches/write  —— 按支号写入（分值在 body）
+        if method == "POST" and parts == ["api", "continuation",
+                                          "branches", "write"]:
+            body = self.read_json()
+            bid = body.get("bid", body.get("branch_id", body.get("id")))
+            if bid is None:
+                raise RejectError("write 需要整数支号 bid")
+            score = body.get("score", body.get("value"))
+            if score is None:
+                raise RejectError("write 需要有限分值 score")
+            view = cont.write_branch(bid, score, self.steps_from(body))
+            self.send_json({"ok": True, "action": "write", "bid": bid,
+                            "continuation": view})
+            return
+
+        # POST /api/continuation/branches/<bid>/write|withdraw
+        if method == "POST" and len(parts) == 5 and parts[1] == "continuation" \
+                and parts[2] == "branches" and parts[4] in ("write", "withdraw"):
+            bid = self.sid(parts[3])
+            if parts[4] == "write":
+                body = self.read_json()
+                score = body.get("score", body.get("value"))
+                if score is None:
+                    raise RejectError("write 需要有限分值 score")
+                view = cont.write_branch(bid, score, self.steps_from(body))
+            else:
+                view = cont.withdraw_branch(bid)
+            self.send_json({"ok": True, "action": parts[4], "bid": bid,
+                            "continuation": view})
+            return
+
+        # DELETE /api/continuation/branches/<bid>  —— 撤支
+        if method == "DELETE" and len(parts) == 4 and parts[1] == "continuation" \
+                and parts[2] == "branches":
+            bid = self.sid(parts[3])
+            view = cont.withdraw_branch(bid)
+            self.send_json({"ok": True, "action": "withdraw", "bid": bid,
+                            "continuation": view})
+            return
+
+        # POST /api/demo/continuation  —— 一键复现前缀续写题面样例
+        if method == "POST" and parts == ["api", "demo", "continuation"]:
+            view = load_continuation_demo(eng)
+            self.send_json({
+                "ok": True,
+                "message": "已锁组并写入支 1000(分值1)/1001(分值2)/1050(分值3)，"
+                           "随后撤回 1050；组损 0.346836，lr=1 回写得 1.926061",
+                "continuation": view,
+                "state": eng.state_view(),
+            })
             return
 
         self.send_json({"ok": False, "error": f"路由不存在: {method} {self.path}"},

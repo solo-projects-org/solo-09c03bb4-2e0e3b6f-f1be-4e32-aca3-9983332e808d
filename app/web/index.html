@@ -136,6 +136,63 @@
           </table>
         </div>
       </div>
+
+      <!-- 前缀续写区 -->
+      <div class="card cont-card">
+        <h2>前缀续写区 <span class="hint">锁主区末态为共享前缀 · 分支按分值 softmax 赋权 · 主区改动不串改已锁组</span></h2>
+
+        <div class="cont-toolbar">
+          <button class="btn btn-primary" id="btnContDemo">② 载入前缀续写题面样例</button>
+          <button class="btn" id="btnContLock">锁定前缀建组</button>
+          <button class="btn btn-danger-ghost" id="btnContUnlock">解锁清空</button>
+          <span id="contStatus" class="badge badge-muted">未锁组</span>
+          <span id="contMainFlag" class="hint" hidden></span>
+        </div>
+
+        <div class="cont-metrics">
+          <div class="cont-metric"><span class="k">锁定末态 z</span><code id="contLockedFinal">—</code></div>
+          <div class="cont-metric"><span class="k">组损 G</span><code id="contGroupLoss">—</code></div>
+          <div class="cont-metric"><span class="k">∂G/∂s₀</span><code id="contGrad0">—</code></div>
+          <div class="cont-metric"><span class="k">有效支 / 跳过</span><code id="contCounts">—</code></div>
+        </div>
+
+        <div class="form-row">
+          <label class="sid-label">支号（整数）
+            <input type="number" id="bidInput" value="1000" step="1" />
+          </label>
+          <label class="sid-label">有限分值
+            <input type="number" id="scoreInput" value="1" step="any" />
+          </label>
+          <div class="btn-row wrap">
+            <button class="btn btn-primary" id="btnBranchWrite">写入分支</button>
+          </div>
+        </div>
+        <div class="step-editor">
+          <div class="step-editor-head">
+            <span>支内步骤（与主区同格式：标志, 门控, 输入, 目标；flag=0 填充会被跳过）</span>
+            <button class="btn btn-mini" id="btnContAddRow">＋ 添加一步</button>
+          </div>
+          <div id="contStepRows" class="step-rows"></div>
+        </div>
+
+        <div class="form-row" style="margin-top:12px">
+          <label class="sid-label">回写正步长 lr
+            <input type="number" id="contLrInput" value="1" min="0" step="0.1" />
+          </label>
+          <button class="btn btn-primary grow" id="btnContWriteback">沿组梯度回写初态并刷新锁定态</button>
+        </div>
+        <p class="muted small">仅当主区自锁组以来未变、且组内有有效支时才回写；未锁 / 空前缀 / 主区已变 / 空组 / 重号 / 未知支 / 非法输入一律拒收保现态。</p>
+
+        <h3 class="list-title">续写分支（softmax 权重；全填充支跳过）</h3>
+        <div class="table-wrap">
+          <table class="cont-table">
+            <thead><tr>
+              <th>支号</th><th>分值</th><th>有效步</th><th>权重</th><th>均损</th><th>末态</th><th>操作</th>
+            </tr></thead>
+            <tbody id="branchTbody"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <!-- 右列：选片核验 -->

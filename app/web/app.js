@@ -7,6 +7,7 @@ const state = {
   data: null,          // /api/state 完整视图
   selectedSid: null,
   busy: false,
+  cont: null,          // /api/continuation 完整续写组视图
 };
 
 // ---------------------------------------------------------------------------
@@ -417,6 +418,189 @@ async function runSelfcheck() {
 }
 
 // ---------------------------------------------------------------------------
+// 前缀续写区
+// ---------------------------------------------------------------------------
+
+const contEditor = { rows: [] };
+
+function addContStepRow(preset) {
+  const dim = state.data ? state.data.dim : Number($("dimInput").value) || 1;
+  const row = document.createElement("div");
+  row.className = "step-row";
+  const p = preset || { flag: 1, g: Array(dim).fill(0.5), x: Array(dim).fill(0), y: Array(dim).fill(0) };
+  const join = (a) => a.join(", ");
+  row.innerHTML = `
+    <select class="flag-sel" title="0=填充（跳过），1=有效">
+      <option value="1" ${p.flag === 1 ? "selected" : ""}>1 有效</option>
+      <option value="0" ${p.flag === 0 ? "selected" : ""}>0 填充</option>
+    </select>
+    <input class="in-g" value="${join(p.g)}" placeholder="门控 g（${dim} 维，有效∈[0,1]）" />
+    <input class="in-x" value="${join(p.x)}" placeholder="输入 x（${dim} 维）" />
+    <input class="in-y" value="${join(p.y)}" placeholder="目标 y（${dim} 维）" />
+    <button class="row-del" title="删除此行">×</button>`;
+  row.querySelector(".flag-sel").addEventListener("change", (e) => {
+    row.classList.toggle("is-padding", e.target.value === "0");
+  });
+  row.classList.toggle("is-padding", p.flag === 0);
+  row.querySelector(".row-del").addEventListener("click", () => row.remove());
+  $("contStepRows").appendChild(row);
+}
+
+function collectContSteps() {
+  const dim = state.data ? state.data.dim : Number($("dimInput").value) || 1;
+  const rows = [...$("contStepRows").querySelectorAll(".step-row")];
+  if (rows.length === 0) throw new Error("分支至少包含一个步骤（空片拒收）");
+  return rows.map((row, i) => {
+    const flag = Number(row.querySelector(".flag-sel").value);
+    const g = parseVecText(row.querySelector(".in-g").value, dim, `第 ${i + 1} 步门控`);
+    const x = parseVecText(row.querySelector(".in-x").value, dim, `第 ${i + 1} 步输入`);
+    const y = parseVecText(row.querySelector(".in-y").value, dim, `第 ${i + 1} 步目标`);
+    if (flag === 1 && g.some((v) => v < 0 || v > 1)) {
+      throw new Error(`第 ${i + 1} 个有效步门控超出 [0,1]：[${g.join(", ")}]`);
+    }
+    const pack = (v) => (dim === 1 ? v[0] : v);
+    return [flag, pack(g), pack(x), pack(y)];
+  });
+}
+
+function renderContMetrics(c) {
+  const statusEl = $("contStatus");
+  const flagEl = $("contMainFlag");
+  if (!c || !c.locked) {
+    statusEl.className = "badge badge-muted";
+    statusEl.textContent = "未锁组";
+    flagEl.hidden = true;
+    $("contLockedFinal").textContent = "—";
+    $("contGroupLoss").textContent = "—";
+    $("contGrad0").textContent = "—";
+    $("contCounts").textContent = "—";
+    return;
+  }
+  statusEl.className = "badge badge-locked";
+  statusEl.textContent = `已锁组 · 前缀有效步 ${c.prefix_valid_steps}`;
+  $("contLockedFinal").textContent = `[${fmtVec(c.locked_final, 9)}]`;
+  $("contGroupLoss").textContent = c.group_loss === null ? "空（无有效支）" : fmt(c.group_loss, 9);
+  $("contGrad0").textContent = c.initial_grad === null ? "—" : `[${fmtVec(c.initial_grad, 9)}]`;
+  $("contCounts").textContent = `${c.valid_branch_count} / ${c.skipped_branch_count}`;
+  if (c.main_changed) {
+    flagEl.hidden = false;
+    flagEl.innerHTML = '<span class="badge badge-changed">主区已变 · 回写将拒收</span>';
+  } else {
+    flagEl.hidden = true;
+  }
+}
+
+function renderBranchTable(c) {
+  const tbody = $("branchTbody");
+  tbody.innerHTML = "";
+  if (!c || !c.locked || c.branches.length === 0) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td colspan="7" class="muted small" style="text-align:center;padding:16px">
+      暂无续写分支 —— 锁组后按支号写入</td>`;
+    tbody.appendChild(tr);
+    return;
+  }
+  c.branches.forEach((b) => {
+    const tr = document.createElement("tr");
+    if (b.skipped) tr.classList.add("row-skip");
+    const pct = Math.max(0, Math.min(100, b.weight * 100));
+    const weightCell = b.skipped
+      ? '<span class="tag-pad">跳过</span>'
+      : `<span class="weight-bar" style="width:${Math.max(2, pct * 0.9)}px"></span>${fmt(b.weight, 6)}`;
+    tr.innerHTML = `
+      <td class="num"><b>${b.bid}</b></td>
+      <td class="num">${fmt(b.score, 6)}</td>
+      <td class="num">${b.valid_steps}${b.skipped ? ' <span class="tag-pad">全填充</span>' : ""}</td>
+      <td class="num">${weightCell}</td>
+      <td class="num">${b.avg_loss === null ? "—" : fmt(b.avg_loss, 8)}</td>
+      <td class="num">${(b.endpoint || []).map((v) => fmt(v, 5)).join(", ")}</td>
+      <td><button class="link-btn cont-withdraw" data-bid="${b.bid}" style="color:var(--danger)">撤回</button></td>`;
+    tr.querySelector(".cont-withdraw").addEventListener("click", () =>
+      withBusy(() => withdrawBranch(b.bid)));
+    tbody.appendChild(tr);
+  });
+}
+
+async function refreshContinuation() {
+  try {
+    const data = await api("GET", "/api/continuation");
+    state.cont = data.continuation;
+    renderContMetrics(state.cont);
+    renderBranchTable(state.cont);
+  } catch (err) {
+    logLine(`拉取续写区失败：${err.message}`, "err");
+  }
+}
+
+async function loadContDemo() {
+  const data = await api("POST", "/api/demo/continuation", {});
+  state.cont = data.continuation;
+  renderDashboard(data.state);
+  renderShardList();
+  renderContMetrics(state.cont);
+  renderBranchTable(state.cont);
+  // 预置 1000 支的编辑器内容（含填充行）
+  $("contStepRows").innerHTML = "";
+  addContStepRow({ flag: 1, g: [1.0], x: [0.0], y: [1.0] });
+  addContStepRow({ flag: 0, g: [9.0], x: [0.0], y: [0.0] });
+  $("bidInput").value = 1000;
+  $("scoreInput").value = 1;
+  logLine(`续写样例已载入：组损=${fmt(state.cont.group_loss, 6)}，lr=1 回写得 1.926061`, "ok");
+}
+
+async function lockContinuation() {
+  const data = await api("POST", "/api/continuation/lock", {});
+  state.cont = data.continuation;
+  renderContMetrics(state.cont);
+  renderBranchTable(state.cont);
+  logLine("已锁定主区有效链末态为共享前缀并建组", "ok");
+}
+
+async function unlockContinuation() {
+  if (!window.confirm("解锁并清空全部续写分支？（主区不受影响）")) return;
+  const data = await api("POST", "/api/continuation/unlock", {});
+  state.cont = data.continuation;
+  renderContMetrics(state.cont);
+  renderBranchTable(state.cont);
+  logLine("续写组已解锁并清空", "info");
+}
+
+async function writeBranch() {
+  const bid = Number($("bidInput").value);
+  if (!Number.isInteger(bid)) throw new Error("支号必须是整数");
+  const score = Number($("scoreInput").value);
+  if (!Number.isFinite(score)) throw new Error("分支分值必须有限");
+  const steps = collectContSteps();
+  const data = await api("POST",
+    `/api/continuation/branches/${bid}/write`, { score, steps });
+  state.cont = data.continuation;
+  renderContMetrics(state.cont);
+  await refreshContinuation();
+  logLine(`支 ${bid} 写入成功（分值 ${score}，${steps.length} 行）`, "ok");
+}
+
+async function withdrawBranch(bid) {
+  if (!window.confirm(`确认撤回支号 ${bid}？（未知支会被拒收）`)) return;
+  const data = await api("DELETE", `/api/continuation/branches/${bid}`);
+  state.cont = data.continuation;
+  renderContMetrics(state.cont);
+  await refreshContinuation();
+  logLine(`支 ${bid} 已撤回`, "ok");
+}
+
+async function contWriteback() {
+  const lr = Number($("contLrInput").value);
+  if (!Number.isFinite(lr) || lr <= 0) throw new Error("回写步长必须是有限正数");
+  const data = await api("POST", "/api/continuation/writeback", { lr });
+  state.cont = data.continuation;
+  renderContMetrics(state.cont);
+  renderBranchTable(state.cont);
+  renderDashboard(data.dashboard);
+  logLine(`续写回写 lr=${lr}：s₀=[${fmtVec(data.dashboard.initial, 9)}]，` +
+    `组损=${state.cont.group_loss === null ? "空" : fmt(state.cont.group_loss, 9)}`, "ok");
+}
+
+// ---------------------------------------------------------------------------
 // 健康检查与初始化
 // ---------------------------------------------------------------------------
 
@@ -447,6 +631,12 @@ function bindEvents() {
   $("btnReplace").addEventListener("click", () => withBusy(replaceShard));
   $("btnDelete").addEventListener("click", () => withBusy(() => deleteShard(Number($("sidInput").value))));
   $("btnAddRow").addEventListener("click", () => addStepRow());
+  $("btnContDemo").addEventListener("click", () => withBusy(loadContDemo));
+  $("btnContLock").addEventListener("click", () => withBusy(lockContinuation));
+  $("btnContUnlock").addEventListener("click", () => withBusy(unlockContinuation));
+  $("btnBranchWrite").addEventListener("click", () => withBusy(writeBranch));
+  $("btnContAddRow").addEventListener("click", () => addContStepRow());
+  $("btnContWriteback").addEventListener("click", () => withBusy(contWriteback));
   $("dimInput").addEventListener("change", () => {
     const dim = Number($("dimInput").value);
     if (Number.isInteger(dim) && dim >= 1) {
@@ -459,6 +649,8 @@ async function init() {
   bindEvents();
   addStepRow({ flag: 1, g: [0.5], x: [1], y: [1] });
   addStepRow({ flag: 0, g: [9], x: [9], y: [-9] });
+  addContStepRow({ flag: 1, g: [1.0], x: [0.0], y: [1.0] });
+  addContStepRow({ flag: 0, g: [9.0], x: [0.0], y: [0.0] });
   try {
     const data = await api("GET", "/api/state");
     renderDashboard(data);
@@ -471,6 +663,7 @@ async function init() {
     } else {
       logLine("核验台就绪（空会话）。可一键载入题面边界样例。", "info");
     }
+    await refreshContinuation();
   } catch (err) {
     logLine(`初始化失败：${err.message}`, "err");
   }

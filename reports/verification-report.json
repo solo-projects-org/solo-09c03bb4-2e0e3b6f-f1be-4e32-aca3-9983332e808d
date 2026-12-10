@@ -2,6 +2,7 @@
   "all_passed": true,
   "core_passed": true,
   "scale_passed": true,
+  "continuation_scale_passed": true,
   "http_passed": true,
   "base_url": "in-process",
   "results": [
@@ -57,20 +58,58 @@
       "metrics": {}
     },
     {
-      "name": "内存增量 ≤64MiB（实测 40.81 MiB）",
+      "name": "续写样例：锁组末态0.6 / 权重softmax / 组损0.346836 / 回写1.926061(≤1e-5)",
       "ok": true,
-      "detail": "rss 11.4→52.2 MiB",
+      "detail": "组损=0.346836, w1000=0.268941, w1001=0.731059, 回写s0=1.926061",
       "metrics": {
-        "mem_delta_mib": 40.81
+        "group_loss": 0.3468363811999518,
+        "s0_after_writeback": 1.9260612548383984
+      }
+    },
+    {
+      "name": "续写随机一致性 200 组（多维/乱序/填充/悬殊分值/回写对暴力）",
+      "ok": true,
+      "detail": "最大偏差 1.421e-14（阈值 1e-9）",
+      "metrics": {
+        "worst_diff": 1.4210854715202004e-14,
+        "trials": 200
+      }
+    },
+    {
+      "name": "续写不变量：平移≤1e-12 / 撤支复原 / 全填充跳过 / 拒收保态 / 主区隔离",
+      "ok": true,
+      "detail": "全部不变量与拒收路径成立",
+      "metrics": {}
+    },
+    {
+      "name": "内存增量 ≤64MiB（实测 40.78 MiB）",
+      "ok": true,
+      "detail": "rss 11.5→52.2 MiB",
+      "metrics": {
+        "mem_delta_mib": 40.78
       }
     },
     {
       "name": "定长操作 1k→10k 片不线性变慢（中位延迟阈值内且倍率≤4）",
       "ok": true,
-      "detail": "inspect_shard: 1k=1.463ms 10k=1.119ms ratio=0.77；replace_shard: 1k=1.373ms 10k=1.217ms ratio=0.89；submit_shard: 1k=0.568ms 10k=0.669ms ratio=1.18；delete_shard: 1k=0.474ms 10k=0.510ms ratio=1.08；swap_two_shards: 1k=1.584ms 10k=1.616ms ratio=1.02；update_initial_gd: 1k=0.048ms 10k=0.012ms ratio=0.24；朴素全链前向+反向对照: 624.1ms",
+      "detail": "inspect_shard: 1k=1.922ms 10k=2.183ms ratio=1.14；replace_shard: 1k=1.523ms 10k=2.476ms ratio=1.63；submit_shard: 1k=1.171ms 10k=0.960ms ratio=0.82；delete_shard: 1k=0.577ms 10k=0.841ms ratio=1.46；swap_two_shards: 1k=3.447ms 10k=5.161ms ratio=1.50；update_initial_gd: 1k=0.015ms 10k=0.032ms ratio=2.17；朴素全链前向+反向对照: 882.4ms",
       "metrics": {
-        "naive_full_chain_ms": 624.12
+        "naive_full_chain_ms": 882.42
       }
+    },
+    {
+      "name": "续写支内存增量 ≤64MiB（实测 16.53 MiB）",
+      "ok": true,
+      "detail": "rss 11.6→28.1 MiB",
+      "metrics": {
+        "mem_delta_mib": 16.53
+      }
+    },
+    {
+      "name": "续写定长写/撤/回写 1k→4k 支不线性变慢（倍率≤4）",
+      "ok": true,
+      "detail": "write_branch_ms: 1k=0.622ms 4k=0.927ms ratio=1.49；withdraw_branch_ms: 1k=0.234ms 4k=0.505ms ratio=2.15；writeback_ms: 1k=0.068ms 4k=0.021ms ratio=0.31",
+      "metrics": {}
     },
     {
       "name": "GET /api/health",
@@ -81,7 +120,7 @@
     {
       "name": "GET / 返回核验台页面",
       "ok": true,
-      "detail": "bytes=6970",
+      "detail": "bytes=9520",
       "metrics": {}
     },
     {
@@ -159,7 +198,97 @@
     {
       "name": "HTTP /api/selfcheck 全部核心检查通过",
       "ok": true,
-      "detail": "checks=6 failed=[]",
+      "detail": "checks=9 failed=[]",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 续写样例：锁组末态0.6 / softmax权重 / 组损0.346836",
+      "ok": true,
+      "detail": "status=200 group_loss=0.3468363811999518 z=0.6000000000000001 weights=(0.2689414213699951,0.7310585786300049)",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP GET /api/continuation 完整支明细",
+      "ok": true,
+      "detail": "status=200",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP GET /api/state 附带续写紧凑组态",
+      "ok": true,
+      "detail": "status=200",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 续写回写 lr=1：s0=1.926061，锁定末态递推刷新",
+      "ok": true,
+      "detail": "status=200 s0=1.9260612548383984 z=0.5704245019353594 expect_z=0.5704245019353593",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 全填充支写入被跳过且组量不变",
+      "ok": true,
+      "detail": "valid=2 skipped=1",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 撤支 9001 成功",
+      "ok": true,
+      "detail": "status=200",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 重号支写入拒收(409)",
+      "ok": true,
+      "detail": "status=409",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 未知支撤回拒收(404)",
+      "ok": true,
+      "detail": "status=404",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 非法分值拒收(400)",
+      "ok": true,
+      "detail": "status=400",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 非正回写步长拒收(400)",
+      "ok": true,
+      "detail": "status=400",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 续写拒收后初态保持",
+      "ok": true,
+      "detail": "s0=1.9260612548383984->1.9260612548383984",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 主区变更不串改已锁组快照",
+      "ok": true,
+      "detail": "main_changed=True",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 主区已变时回写拒收(409)保态",
+      "ok": true,
+      "detail": "status=409",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 未锁组回写拒收(409)",
+      "ok": true,
+      "detail": "status=409",
+      "metrics": {}
+    },
+    {
+      "name": "HTTP 主区有有效步时可重新锁组",
+      "ok": true,
+      "detail": "status=200",
       "metrics": {}
     }
   ]

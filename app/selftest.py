@@ -17,6 +17,7 @@ from .engine import (
     RejectError,
     load_canonical,
 )
+from .continuation import ContinuationEngine, load_continuation_demo
 
 # ---------------------------------------------------------------------------
 # 独立暴力参考实现：不使用任何摘要/Treap 逻辑，直接逐条展开全链
@@ -514,6 +515,324 @@ def _snapshot_jsonable(engine: Engine) -> str:
                       allow_nan=False, default=str)
 
 
+# ---------------------------------------------------------------------------
+# 前缀续写区检查
+# ---------------------------------------------------------------------------
+
+
+def check_continuation_demo() -> Check:
+    """题面续写样例：锁组、支权重/均损、组损、回写数值。"""
+    eng = ContinuationEngine()
+    view = load_continuation_demo(eng)
+    problems: list[str] = []
+
+    if max_abs_diff(view["locked_final"], [0.6]) > 1e-12:
+        problems.append(f"锁定末态 {view['locked_final']} != 0.6")
+    by_bid = {b["bid"]: b for b in view["branches"]}
+    if set(by_bid) != {1000, 1001}:
+        problems.append(f"撤回 1050 后支集合应为 {{1000,1001}}，实际 {set(by_bid)}")
+    else:
+        w1000, w1001 = by_bid[1000]["weight"], by_bid[1001]["weight"]
+        if abs(w1000 - 0.2689414213699951) > 1e-12 or \
+                abs(w1001 - 0.7310585786300049) > 1e-12:
+            problems.append(f"softmax 权重错误: {w1000}, {w1001}")
+        if abs(w1000 + w1001 - 1.0) > 1e-12:
+            problems.append("有效支权重和不为 1")
+        if abs(by_bid[1000]["avg_loss"] - 0.08) > 1e-12:
+            problems.append(f"1000 均损 {by_bid[1000]['avg_loss']} != 0.08")
+        if abs(by_bid[1001]["avg_loss"] - 0.445) > 1e-12:
+            problems.append(f"1001 均损 {by_bid[1001]['avg_loss']} != 0.445")
+    if view["group_loss"] is None or abs(view["group_loss"] - 0.346836) > 1e-6:
+        problems.append(f"组损 {view['group_loss']} 与 0.346836 差>1e-6")
+
+    wb = eng.continuation.writeback(1.0)
+    if abs(eng.s0[0] - 1.926061) > 1e-5:
+        problems.append(f"lr=1 回写后初态 {eng.s0[0]} 与 1.926061 差>1e-5")
+    # 回写后锁定末态应由新初态沿同前缀递推：z = 0.4·s0 − 0.2
+    # （前缀 P=0.5·0.8=0.4，q=1·0.8+(−1)=−0.2；s0=2 时 z=0.6）
+    expect_z = 0.4 * eng.s0[0] - 0.2
+    if max_abs_diff(wb["locked_final"], [expect_z]) > 1e-12:
+        problems.append("回写后锁定末态未按新初态递推刷新")
+
+    return Check(
+        "续写样例：锁组末态0.6 / 权重softmax / 组损0.346836 / 回写1.926061(≤1e-5)",
+        not problems,
+        "; ".join(problems) or
+        f"组损={view['group_loss']:.6f}, w1000={by_bid[1000]['weight']:.6f}, "
+        f"w1001={by_bid[1001]['weight']:.6f}, 回写s0={eng.s0[0]:.6f}",
+        {"group_loss": view["group_loss"], "s0_after_writeback": eng.s0[0]},
+    )
+
+
+def _brute_continuation(dim: int, s0: list[float],
+                        main_shards: list[tuple[int, list]],
+                        branches: list[tuple[int, float, list]]) -> dict:
+    """独立暴力参考：显式展开共享前缀与各续写支的加权组损/梯度。"""
+    s = [float(v) for v in s0]
+    P = [1.0] * dim
+    for sid, steps in sorted(main_shards, key=lambda it: it[0]):
+        for row in steps:
+            flag, g, x, y = _ref_row(row, dim)
+            if flag == 0:
+                continue
+            s = [g[d] * s[d] + x[d] for d in range(dim)]
+            P = [P[d] * g[d] for d in range(dim)]
+    z = s
+    valid = [(bid, sc, st) for bid, sc, st in branches
+             if any(int(r[0] if not isinstance(r, dict) else r.get("flag")) == 1
+                    for r in st)]
+    if not valid:
+        return {"z": z, "group_loss": None, "grad_s0": None, "weights": {}}
+    shift = max(sc for _, sc, _ in valid)
+    exps = {bid: math.exp(sc - shift) for bid, sc, _ in valid}
+    E = sum(exps.values())
+    weights = {bid: e / E for bid, e in exps.items()}
+    group_loss = 0.0
+    grad_z = [0.0] * dim
+    for bid, sc, steps in valid:
+        cur = z[:]
+        rec = []
+        for row in steps:
+            flag, g, x, y = _ref_row(row, dim)
+            if flag == 0:
+                continue
+            sp = cur[:]
+            cur = [g[d] * cur[d] + x[d] for d in range(dim)]
+            rec.append((g, x, y, sp, cur))
+        n = len(rec)
+        total = sum(0.5 * sum((r[4][d] - r[2][d]) ** 2 for d in range(dim))
+                    for r in rec)
+        group_loss += weights[bid] * total / n
+        delta = [rec[-1][4][d] - rec[-1][2][d] for d in range(dim)]
+        for j in range(len(rec) - 1, 0, -1):
+            g = rec[j][0]
+            _, _, py, _, pso = rec[j - 1]
+            delta = [(pso[d] - py[d]) + g[d] * delta[d] for d in range(dim)]
+        d_avg_dz = [rec[0][0][d] * delta[d] / n for d in range(dim)]
+        for d in range(dim):
+            grad_z[d] += weights[bid] * d_avg_dz[d]
+    return {"z": z, "group_loss": group_loss,
+            "grad_s0": [P[d] * grad_z[d] for d in range(dim)],
+            "weights": weights}
+
+
+def _cont_random_steps(rng: random.Random, dim: int, k: int,
+                       force_valid: bool = False) -> list:
+    rows = []
+    for _ in range(k):
+        if rng.random() < 0.3:
+            rows.append([0, [rng.uniform(-9, 9) for _ in range(dim)],
+                         [rng.uniform(-3, 3) for _ in range(dim)],
+                         [rng.uniform(-3, 3) for _ in range(dim)]])
+        else:
+            g = [rng.random() for _ in range(dim)]
+            x = [rng.uniform(-3, 3) for _ in range(dim)]
+            y = [rng.uniform(-3, 3) for _ in range(dim)]
+            rows.append([1, g, x, y])
+    if force_valid and not any(r[0] == 1 for r in rows):
+        rows[0] = [1, [rng.random() for _ in range(dim)],
+                   [rng.uniform(-3, 3) for _ in range(dim)],
+                   [rng.uniform(-3, 3) for _ in range(dim)]]
+    return rows
+
+
+def check_continuation_random(trials: int = 200) -> Check:
+    """多维随机续写场景对暴力参考；含写撤、回写、乱序支号、填充、悬殊分值。"""
+    rng = random.Random(909090)
+    worst = 0.0
+    for trial in range(trials):
+        dim = rng.randint(1, 5)
+        s0 = [rng.uniform(-2, 2) for _ in range(dim)]
+        eng = ContinuationEngine(dim=dim, initial=s0, seed=30000 + trial)
+        main_shards = []
+        for sid in rng.sample(range(-6, 10), rng.randint(1, 5)):
+            st = _cont_random_steps(rng, dim, rng.randint(1, 4), force_valid=True)
+            eng.submit(sid, st)
+            main_shards.append((sid, st))
+        eng.continuation.lock()
+        branches = []
+        bids = rng.sample(range(-99, 9999), rng.randint(1, 6))
+        for bid in rng.sample(bids, len(bids)):  # 乱序写入
+            st = _cont_random_steps(rng, dim, rng.randint(1, 5))
+            sc = rng.choice([rng.uniform(-20, 20),
+                             rng.uniform(-500, 500)])  # 含悬殊分值
+            eng.continuation.write_branch(bid, sc, st)
+            branches.append((bid, sc, st))
+        view = eng.continuation.view()
+        ref = _brute_continuation(dim, s0, main_shards, branches)
+        worst = max(worst, max_abs_diff(view["locked_final"], ref["z"]))
+        worst = max(worst, max_abs_diff(view["group_loss"], ref["group_loss"]))
+        worst = max(worst, max_abs_diff(view["initial_grad"], ref["grad_s0"]))
+        for b in view["branches"]:
+            if b["skipped"]:
+                continue
+            worst = max(worst, abs(b["weight"] - ref["weights"][b["bid"]]))
+        if view["valid_branch_count"]:
+            worst = max(worst, abs(
+                sum(b["weight"] for b in view["branches"]) - 1.0))
+            lr = rng.uniform(0.01, 1.2)
+            before = [v for v in eng.s0]
+            wb = eng.continuation.writeback(lr)
+            expect_s0 = [before[d] - lr * view["initial_grad"][d]
+                         for d in range(dim)]
+            worst = max(worst, max_abs_diff(list(eng.s0), expect_s0))
+            ref2 = _brute_continuation(dim, expect_s0, main_shards, branches)
+            worst = max(worst, max_abs_diff(wb["group_loss"], ref2["group_loss"]))
+            worst = max(worst, max_abs_diff(wb["locked_final"], ref2["z"]))
+    ok = worst <= 1e-9
+    return Check(
+        f"续写随机一致性 {trials} 组（多维/乱序/填充/悬殊分值/回写对暴力）",
+        ok, f"最大偏差 {worst:.3e}（阈值 1e-9）",
+        {"worst_diff": worst, "trials": trials},
+    )
+
+
+def check_continuation_invariants() -> Check:
+    """平移不变、撤支复原、全填充跳过、拒收保态、主区变更隔离。"""
+    rng = random.Random(31337)
+    problems: list[str] = []
+
+    # 1) 分值全体同加 1000：权重/组损/梯度不变（≤1e-12）
+    eng = ContinuationEngine(dim=3, initial=[0.3, -0.7, 1.2])
+    eng.submit(1, _cont_random_steps(rng, 3, 3, force_valid=True))
+    eng.continuation.lock()
+    spec = [(7, 1.0, _cont_random_steps(rng, 3, 3)),
+            (8, -2.5, _cont_random_steps(rng, 3, 2)),
+            (9, 4.0, _cont_random_steps(rng, 3, 4))]
+    for bid, sc, st in spec:
+        eng.continuation.write_branch(bid, sc, st)
+    v1 = eng.continuation.view()
+    eng.continuation.unlock()
+    eng.continuation.lock()
+    for bid, sc, st in spec:
+        eng.continuation.write_branch(bid, sc + 1000.0, st)
+    v2 = eng.continuation.view()
+    for key in ("group_loss", "group_grad_locked", "initial_grad", "locked_final"):
+        d = max_abs_diff(v1[key], v2[key])
+        if d > 1e-12:
+            problems.append(f"分值+1000 后 {key} 偏差 {d}")
+    for b1, b2 in zip(v1["branches"], v2["branches"]):
+        if abs(b1["weight"] - b2["weight"]) > 1e-12:
+            problems.append("分值+1000 后权重改变")
+
+    # 2) 撤支后同内容重写：视图复原（≤1e-12）
+    eng = ContinuationEngine(dim=2, initial=[0.1, 0.2])
+    eng.submit(3, _cont_random_steps(rng, 2, 3, force_valid=True))
+    eng.continuation.lock()
+    spec2 = [(100, 0.5, _cont_random_steps(rng, 2, 2)),
+             (200, 1.5, _cont_random_steps(rng, 2, 3)),
+             (300, -1.0, _cont_random_steps(rng, 2, 1))]
+    for bid, sc, st in spec2:
+        eng.continuation.write_branch(bid, sc, st)
+    before = eng.continuation.view()
+    eng.continuation.withdraw_branch(200)
+    eng.continuation.write_branch(200, 1.5, spec2[1][2])
+    if max_abs_diff(before, eng.continuation.view()) > 1e-12:
+        problems.append("撤支后同内容重写未能复原")
+
+    # 3) 全填充支跳过：权重 0、均损 null，组量不变
+    eng = ContinuationEngine(dim=2, initial=[0.1, 0.2])
+    eng.submit(3, _cont_random_steps(rng, 2, 3, force_valid=True))
+    eng.continuation.lock()
+    eng.continuation.write_branch(1, 1.0, _cont_random_steps(rng, 2, 3))
+    g0 = eng.continuation.view()
+    eng.continuation.write_branch(
+        999, 5.0, [[0, [9, 9], [9, 9], [9, 9]], [0, [-1, -1], [2, 2], [3, 3]]])
+    g1 = eng.continuation.view()
+    pad = next(b for b in g1["branches"] if b["bid"] == 999)
+    if not pad["skipped"] or pad["weight"] != 0.0 or pad["avg_loss"] is not None:
+        problems.append("全填充支未被跳过")
+    for key in ("group_loss", "initial_grad", "locked_final"):
+        if max_abs_diff(g0[key], g1[key]) > 1e-12:
+            problems.append(f"全填充支污染了 {key}")
+
+    # 4) 拒收保态：未锁/空前缀/重号/未知支/非法分值/非法载荷/空组回写/主区已变
+    empty = ContinuationEngine(dim=1, initial=[1.0])
+    for fn, label, status in [
+        (lambda: empty.continuation.lock(), "空前缀锁组", 409),
+        (lambda: empty.continuation.write_branch(1, 1.0, [[1, 0.5, 0, 0]]),
+         "未锁写支", 409),
+        (lambda: empty.continuation.withdraw_branch(1), "未锁撤支", 409),
+        (lambda: empty.continuation.writeback(1.0), "未锁回写", 409),
+    ]:
+        err = _expect_reject(fn, label, status)
+        if err is not None:
+            problems.append(err.detail)
+
+    eng = ContinuationEngine(dim=1, initial=[1.0])
+    eng.submit(1, [[1, 0.5, 1.0, 1.0]])
+    eng.continuation.lock()
+    eng.continuation.write_branch(55, 1.0, [[1, 0.5, 0, 0]])
+    # 快照在拒收用例开始前取（已包含合法的 55 支），用于比对保态。
+    snap = json_snapshot(eng.continuation.view())
+    s0_before = eng.s0[0]
+    for fn, label, status in [
+        (lambda: eng.continuation.write_branch(1.5, 1.0, [[1, 0.5, 0, 0]]),
+         "非整支号", 400),
+        (lambda: eng.continuation.write_branch(2, float("nan"),
+                                               [[1, 0.5, 0, 0]]), "NaN分值", 400),
+        (lambda: eng.continuation.write_branch(2, 1.0, []), "空片", 400),
+        (lambda: eng.continuation.write_branch(2, 1.0,
+                                               [[1, 1.5, 0, 0]]), "门控越界", 400),
+        (lambda: eng.continuation.write_branch(2, "x",
+                                               [[1, 0.5, 0, 0]]), "字符串分值", 400),
+        (lambda: eng.continuation.write_branch(55, 2.0, [[1, 0.5, 0, 0]]),
+         "重号写入", 409),
+        (lambda: eng.continuation.withdraw_branch(404), "未知撤支", 404),
+        (lambda: eng.continuation.writeback(0), "零步长", 400),
+        (lambda: eng.continuation.writeback(-1.0), "负步长", 400),
+    ]:
+        err = _expect_reject(fn, label, status)
+        if err is not None:
+            problems.append(err.detail)
+    if json_snapshot(eng.continuation.view()) != snap or eng.s0[0] != s0_before:
+        problems.append("续写拒收后现态发生变化")
+
+    # 全填充组回写拒收
+    eng2 = ContinuationEngine(dim=1, initial=[1.0])
+    eng2.submit(1, [[1, 0.5, 1.0, 1.0]])
+    eng2.continuation.lock()
+    eng2.continuation.write_branch(1, 1.0, [[0, 9, 9, 9]])
+    err = _expect_reject(lambda: eng2.continuation.writeback(1.0),
+                         "空组(全填充)回写", 409)
+    if err is not None:
+        problems.append(err.detail)
+
+    # 5) 主区变更不串改已锁组，且回写拒收；仅改初态（主区 GD）不判主区已变
+    locked_snap = eng.continuation.view()
+    eng.submit(2, [[1, 0.7, 0.5, 0.5]])
+    after = eng.continuation.view()
+    if not after["main_changed"]:
+        problems.append("主区分片变更后 main_changed 应为真")
+    for key in ("locked_final", "group_loss", "initial_grad", "branches"):
+        if max_abs_diff(locked_snap[key], after[key]) > 1e-12:
+            problems.append(f"主区变更串改了已锁组的 {key}")
+    err = _expect_reject(lambda: eng.continuation.writeback(1.0),
+                         "主区已变回写", 409)
+    if err is not None:
+        problems.append(err.detail)
+
+    eng3 = ContinuationEngine(dim=1, initial=[2.0])
+    eng3.submit(1, [[1, 0.5, 1.0, 1.0]])
+    eng3.continuation.lock()
+    eng3.continuation.write_branch(7, 1.0, [[1, 1.0, 0.0, 1.0]])
+    eng3.apply_gd(0.3)
+    if eng3.continuation.view()["main_changed"]:
+        problems.append("仅改初态不应判为主区变更")
+    wb = eng3.continuation.writeback(1.0)
+    if abs(wb["locked_final"][0] - (0.5 * eng3.s0[0] + 1.0)) > 1e-12:
+        problems.append("回写后锁定末态刷新错误")
+
+    return Check("续写不变量：平移≤1e-12 / 撤支复原 / 全填充跳过 / 拒收保态 / 主区隔离",
+                 not problems, "; ".join(problems) or "全部不变量与拒收路径成立")
+
+
+def json_snapshot(obj: dict) -> str:
+    import json
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                      allow_nan=False, default=str)
+
+
 def run_core_checks() -> list[Check]:
     return [
         check_canonical(),
@@ -522,4 +841,7 @@ def run_core_checks() -> list[Check]:
         check_delete_restore_random(),
         check_rejections(),
         check_dashboard_blank(),
+        check_continuation_demo(),
+        check_continuation_random(),
+        check_continuation_invariants(),
     ]

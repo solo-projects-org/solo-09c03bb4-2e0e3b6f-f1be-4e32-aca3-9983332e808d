@@ -73,6 +73,121 @@ def http_call(base: str, method: str, path: str, body=None, timeout: int = 60):
             return exc.code, {"raw": raw}
 
 
+def run_http_continuation_contract(base: str, record) -> bool:
+    """前缀续写区 HTTP 端到端契约（含题面数值、全填充跳过、拒收保态、主区隔离）。"""
+    ok_all = True
+    print("\n--- 3b. 前缀续写区 HTTP 契约 ---")
+
+    status, demo = http_call(base, "POST", "/api/demo/continuation", {})
+    c = demo.get("continuation", {})
+    gl = c.get("group_loss")
+    z = (c.get("locked_final") or [None])[0]
+    branches = {b["bid"]: b for b in c.get("branches", [])}
+    ok = (status == 200 and demo.get("ok") and gl is not None
+          and abs(gl - 0.346836) <= 1e-6 and abs(z - 0.6) <= 1e-12
+          and set(branches) == {1000, 1001}
+          and abs(branches[1000]["weight"] - 0.26894142137) <= 1e-9
+          and abs(branches[1001]["weight"] - 0.73105857863) <= 1e-9
+          and c.get("main_changed") is False)
+    ok_all &= record("HTTP 续写样例：锁组末态0.6 / softmax权重 / 组损0.346836",
+                     ok, f"status={status} group_loss={gl} z={z} "
+                     f"weights=({branches.get(1000, {}).get('weight')},"
+                     f"{branches.get(1001, {}).get('weight')})")
+
+    # GET /api/continuation 与 GET /api/state 附带组态
+    status, getc = http_call(base, "GET", "/api/continuation")
+    ok_all &= record("HTTP GET /api/continuation 完整支明细",
+                     status == 200 and len(getc["continuation"]["branches"]) == 2,
+                     f"status={status}")
+    status, st = http_call(base, "GET", "/api/state")
+    ok_all &= record("HTTP GET /api/state 附带续写紧凑组态",
+                     status == 200 and st.get("continuation", {}).get("locked") is True
+                     and "branches" not in st.get("continuation", {}),
+                     f"status={status}")
+
+    # 回写 lr=1：s0=1.926061（≤1e-5），锁定末态按新初态刷新
+    status, wb = http_call(base, "POST", "/api/continuation/writeback",
+                           {"lr": 1.0})
+    wbc = wb.get("continuation", {})
+    s0 = (wb.get("dashboard", {}).get("initial") or [None])[0]
+    z2 = (wbc.get("locked_final") or [None])[0]
+    expect_z = 0.4 * s0 - 0.2 if s0 is not None else None
+    ok = (status == 200 and s0 is not None and abs(s0 - 1.926061) <= 1e-5
+          and z2 is not None and abs(z2 - expect_z) <= 1e-9)
+    ok_all &= record("HTTP 续写回写 lr=1：s0=1.926061，锁定末态递推刷新",
+                     ok, f"status={status} s0={s0} z={z2} expect_z={expect_z}")
+
+    # 全填充支写入：跳过（权重0、均损 null），组量不变
+    status, pad = http_call(
+        base, "POST", "/api/continuation/branches/write",
+        {"bid": 9001, "score": 9, "steps": [[0, 9, 9, 9]]})
+    pc = pad.get("continuation", {})
+    ok = (status == 200 and pc.get("valid_branch_count") == 2
+          and pc.get("skipped_branch_count") == 1
+          and abs(pc.get("group_loss") - wbc["group_loss"]) <= 1e-12)
+    ok_all &= record("HTTP 全填充支写入被跳过且组量不变", ok,
+                     f"valid={pc.get('valid_branch_count')} "
+                     f"skipped={pc.get('skipped_branch_count')}")
+    status, _ = http_call(base, "DELETE", "/api/continuation/branches/9001")
+    ok_all &= record("HTTP 撤支 9001 成功", status == 200, f"status={status}")
+
+    # 拒收保态：重号、未知撤支、非法分值、非正步长
+    s0_before = (http_call(base, "GET", "/api/state")[1].get("initial") or [None])[0]
+    status, dup = http_call(
+        base, "POST", "/api/continuation/branches/1000/write",
+        {"score": 1, "steps": [[1, 1, 0, 1]]})
+    ok_all &= record("HTTP 重号支写入拒收(409)",
+                     status == 409 and dup.get("ok") is False, f"status={status}")
+    status, unk = http_call(base, "DELETE", "/api/continuation/branches/424242")
+    ok_all &= record("HTTP 未知支撤回拒收(404)",
+                     status == 404 and unk.get("ok") is False, f"status={status}")
+    status, badsc = http_call(
+        base, "POST", "/api/continuation/branches/7001/write",
+        {"score": "x", "steps": [[1, 0.5, 0, 0]]})
+    ok_all &= record("HTTP 非法分值拒收(400)",
+                     status == 400 and badsc.get("ok") is False, f"status={status}")
+    status, badlr = http_call(base, "POST", "/api/continuation/writeback",
+                              {"lr": 0})
+    ok_all &= record("HTTP 非正回写步长拒收(400)",
+                     status == 400 and badlr.get("ok") is False, f"status={status}")
+    _, st_after = http_call(base, "GET", "/api/state")
+    ok_all &= record("HTTP 续写拒收后初态保持",
+                     (st_after.get("initial") or [None])[0] == s0_before,
+                     f"s0={s0_before}->{(st_after.get('initial') or [None])[0]}")
+
+    # 主区变更后回写拒收（409），已锁组快照不被串改
+    locked_before = http_call(base, "GET", "/api/continuation")[1]["continuation"]
+    http_call(base, "POST", "/api/shards/77/submit",
+              {"steps": [[1, 0.5, 1.0, 1.0]]})
+    status, changed = http_call(base, "GET", "/api/continuation")
+    after = changed["continuation"]
+    same_snapshot = (
+        abs(locked_before["group_loss"] - after["group_loss"]) <= 1e-12
+        and locked_before["locked_final"] == after["locked_final"]
+        and [b["bid"] for b in locked_before["branches"]]
+        == [b["bid"] for b in after["branches"]]
+    )
+    ok_all &= record("HTTP 主区变更不串改已锁组快照",
+                     status == 200 and after["main_changed"] is True and same_snapshot,
+                     f"main_changed={after.get('main_changed')}")
+    status, wbrej = http_call(base, "POST", "/api/continuation/writeback",
+                              {"lr": 1.0})
+    ok_all &= record("HTTP 主区已变时回写拒收(409)保态",
+                     status == 409 and wbrej.get("ok") is False, f"status={status}")
+
+    # 解锁后空组回写/写支拒收；重新锁组前主区已有有效步，可再锁
+    http_call(base, "POST", "/api/continuation/unlock", {})
+    status, nolock = http_call(base, "POST", "/api/continuation/writeback",
+                               {"lr": 1.0})
+    ok_all &= record("HTTP 未锁组回写拒收(409)",
+                     status == 409 and nolock.get("ok") is False, f"status={status}")
+    status, relock = http_call(base, "POST", "/api/continuation/lock", {})
+    ok_all &= record("HTTP 主区有有效步时可重新锁组",
+                     status == 200 and relock["continuation"]["locked"] is True,
+                     f"status={status}")
+    return ok_all
+
+
 def run_http_contract(base: str, external: bool) -> bool:
     print("\n=== 3. HTTP 端到端契约 ===")
     ok_all = True
@@ -199,6 +314,8 @@ def run_http_contract(base: str, external: bool) -> bool:
     ok_all &= record("HTTP /api/selfcheck 全部核心检查通过", sc_ok,
                      f"checks={len(checks)} failed={failed}")
 
+    ok_all &= run_http_continuation_contract(base, record)
+
     if external:
         print("  （外部 base-url 模式：测试已在运行中的 Compose 服务上执行，"
               "会话最终停留在题面样例状态）")
@@ -273,6 +390,53 @@ def run_scale_checks() -> bool:
     return ok_mem and scale_ok
 
 
+def run_cont_scale_checks() -> bool:
+    print("\n=== 2b. 前缀续写区规模/内存（16维 / 4千支 / 4步，子进程测 RSS）===")
+    bench_path = ROOT / "app" / "cont_scale_bench.py"
+    proc = subprocess.run(
+        [sys.executable, str(bench_path)],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=600,
+    )
+    if proc.returncode not in (0, 2):
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-4000:])
+        return record("cont_scale_bench 子进程运行", False,
+                      f"exit={proc.returncode}: {proc.stderr[-500:]}")
+    try:
+        report = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-4000:])
+        return record("cont_scale_bench JSON 解析", False, str(exc))
+
+    mem = report["memory"]
+    mem_mib = mem["mem_delta_bytes"] / 1024 / 1024
+    ok_mem = mem["within_64MiB"]
+    record(f"续写支内存增量 ≤64MiB（实测 {mem_mib:.2f} MiB）", ok_mem,
+           f"rss {mem['rss_before_bytes']/1048576:.1f}→"
+           f"{mem['rss_after_build_bytes']/1048576:.1f} MiB",
+           mem_delta_mib=round(mem_mib, 2))
+
+    thresholds = {
+        "write_branch_ms": 25.0,
+        "withdraw_branch_ms": 25.0,
+        "writeback_ms": 5.0,
+    }
+    ratio_limit = 4.0
+    scale_ok = True
+    lines = []
+    for name, limit_ms in thresholds.items():
+        big = report["ops_big_ms"][name]
+        small = report["ops_small_ms"][name]
+        ratio = report["scaling_ratio_big_over_small"][name]
+        good = big <= limit_ms and ratio <= ratio_limit
+        scale_ok &= good
+        lines.append(f"{name}: 1k={small:.3f}ms 4k={big:.3f}ms ratio={ratio:.2f}")
+    record("续写定长写/撤/回写 1k→4k 支不线性变慢（倍率≤4）",
+           scale_ok, "；".join(lines))
+    return ok_mem and scale_ok
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -294,6 +458,7 @@ def main(argv=None) -> int:
         core_ok &= record(check.name, check.ok, check.detail, **check.metrics)
 
     scale_ok = run_scale_checks()
+    cont_scale_ok = run_cont_scale_checks()
 
     httpd = None
     external = bool(args.base_url)
@@ -309,11 +474,12 @@ def main(argv=None) -> int:
             httpd.shutdown()
             httpd.server_close()
 
-    all_ok = core_ok and scale_ok and http_ok
+    all_ok = core_ok and scale_ok and cont_scale_ok and http_ok
     report = {
         "all_passed": all_ok,
         "core_passed": core_ok,
         "scale_passed": scale_ok,
+        "continuation_scale_passed": cont_scale_ok,
         "http_passed": http_ok,
         "base_url": base if external else "in-process",
         "results": results,
